@@ -1,7 +1,7 @@
 # Graph Report - turni-sda  (2026-11-30)
 
 ## Corpus Check
-- Corpus is ~17,909 words - fits in a single context window. You may not need a graph.
+- Corpus is ~18,282 words - fits in a single context window. You may not need a graph.
 
 ## Summary
 - 200 nodes · 381 edges · 11 communities (8 shown, 3 thin omitted)
@@ -53,7 +53,7 @@ Nodes (29): adminAuth, crypto, db, { getAuth }, { getFirestore, FieldValue }, { 
 
 ### Community 1 - "Community 1"
 Cohesion: 0.14
-Nodes (29): CoordinatorViewProps, TEAM_BADGE, VolunteerViewProps, findUnavailabilityForShift(), getShiftIsoDate(), MONTHS_IT, buildWeekShifts(), DaySpec (+21 more)
+Nodes (29): CoordinatorViewProps, TEAM_BADGE, VolunteerViewProps, findUnavailabilityForShift(), getShiftIsoDate(), MONTHS_IT, buildOperationalWeek(), emptyCrew() (+21 more)
 
 ### Community 2 - "Community 2"
 Cohesion: 0.09
