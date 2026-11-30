@@ -1,0 +1,21 @@
+# Dependencies
+node_modules/
+functions/node_modules/
+
+# Build output
+dist/
+tsconfig.tsbuildinfo
+
+# Environment & Firebase local cache
+.env
+.env.local
+.firebase/
+firebase-debug.log
+firestore-debug.log
+
+# Graphify intermediate cache files
+graphify-out/.graphify_*
+graphify-out/cache/
+
+# OS
+.DS_Store

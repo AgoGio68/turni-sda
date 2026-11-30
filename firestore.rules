@@ -1,0 +1,459 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Assumed Data Model
+    // ===============================================================
+    //
+    // Collection: utenti
+    // Document ID: {userId} (Firebase Auth UID)
+    // Note: Intentionally excludes PIN and accessToken (stored in utenti_segreti)
+    // so authenticated crew members can read the roster safely.
+    // Fields:
+    //   - uid: string (optional, immutable, must equal userId if present, 1..128 chars)
+    //   - badge: string (optional, 1..32 chars)
+    //   - name: string (required, 1..100 chars)
+    //   - role: string (required, 'volontario' | 'dipendente' | 'responsabile' | 'admin')
+    //   - team: string (required, 'A' | 'B' | 'C' | 'NONE')
+    //   - managedTeam: string | null (optional, 'A' | 'B' | 'C' | 'ALL' | null; only admin can set/modify)
+    //   - abilitazioneCode: string (optional, 1..32 chars)
+    //   - emergencyDriver: bool (optional)
+    //   - qualifications: list of strings (required, max 4 items, each in ['autista', 'capo', 'dae', 'quarto'])
+    //   - unavailabilities: list of maps (optional, max 20 items; each {id, fromDate, toDate, reason?})
+    //   - fcmTokens: list of strings (optional, max 10 items, each 1..512 chars)
+    //   - createdAt: timestamp (optional, immutable)
+    //   - updatedAt: timestamp (optional)
+    //
+    // Collection: utenti_segreti
+    // Document ID: {userId} (Firebase Auth UID)
+    // Note: Strictly unreadable from clients; accessed by Cloud Functions / Admin SDK.
+    // Managers (responsabile/admin) may write to regenerate PIN/accessToken.
+    // Fields:
+    //   - badge: string (required, 1..32 chars)
+    //   - pin: string (required, 4..16 chars)
+    //   - accessToken: string (required, 1..256 chars)
+    //   - tokenRevoked: bool (required)
+    //   - passwordHash: string (optional, 64..128 chars)
+    //   - updatedAt: timestamp (optional)
+    //
+    // Collection: turni
+    // Document ID: {shiftId}
+    // Fields (ShiftItem):
+    //   - id: string (optional, immutable, 1..128 chars)
+    //   - weekId: string (required, 1..32 chars)
+    //   - team: string (required, 'A' | 'B' | 'C')
+    //   - dayLabel: string (required, 1..64 chars)
+    //   - isoDate: string (optional, immutable for volunteers, 8..16 chars)
+    //   - dayType: string (required, 'Feriale' | 'Festivo')
+    //   - slotName: string (required, 1..50 chars)
+    //   - isDipendente: bool (required)
+    //   - dipPersonName: string | null (optional, 0..100 chars)
+    //   - crew: map (required, keys only in ['autista', 'capo', 'dae', 'quarto'])
+    //       Each CrewSlot:
+    //         - personId: string | null (required, 1..128 chars if string)
+    //         - personName: string | null (required, 1..100 chars if string)
+    //         - status: string (required, 'CONFERMATO' | 'IN_ATTESA' | 'SPOSTATO' | 'SCOPERTO' | 'OPZIONALE')
+    //         - readState: string (required, 'READ' | 'UNREAD' | 'NONE')
+    //   - createdAt: timestamp (optional, immutable)
+    //   - updatedAt: timestamp (optional)
+    //
+    // Collection: notifiche_turni
+    // Document ID: {notifId}
+    // Immutable audit log for shift notifications & dispute resolution.
+    // Fields:
+    //   - id: string (optional, immutable, 1..128 chars)
+    //   - volunteerId: string (required, immutable, 1..128 chars)
+    //   - volunteerName: string (required, immutable, 1..100 chars)
+    //   - respName: string (required, immutable, 1..100 chars)
+    //   - action: string (required, immutable, 'CONFERMATO' | 'SPOSTATO' | 'INSERITO' | 'SOSTITUITO' | 'CANCELLATO' | 'INDISPONIBILE')
+    //   - detail: string (required, immutable, 1..500 chars)
+    //   - sentAt: string | timestamp (required, immutable, 1..64 chars if string)
+    //   - status: string (required, 'UNREAD' | 'READ'; 'UNREAD' on create, 'UNREAD'->'READ' on update)
+    //   - readAt: string | timestamp | null (optional, non-null when marked 'READ')
+    //   - createdAt: timestamp (optional, immutable; required == request.time for INDISPONIBILE)
+    //   - createdBy: string (optional, immutable, 1..128 chars; required == request.auth.uid for INDISPONIBILE)
+    //
+    // ===============================================================
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isValidOptionalString(field, minLen, maxLen) {
+      return !(field in request.resource.data) ||
+        (request.resource.data[field] is string &&
+         request.resource.data[field].size() >= minLen &&
+         request.resource.data[field].size() <= maxLen);
+    }
+
+    function isValidOptionalNullableString(field, minLen, maxLen) {
+      return !(field in request.resource.data) ||
+        request.resource.data[field] == null ||
+        (request.resource.data[field] is string &&
+         request.resource.data[field].size() >= minLen &&
+         request.resource.data[field].size() <= maxLen);
+    }
+
+    // Authority helpers: trust Firebase Auth custom claims OR existing
+    // utenti/{uid} profile role (which regular users cannot self-escalate).
+    function userDocExists() {
+      return exists(/databases/$(database)/documents/utenti/$(request.auth.uid));
+    }
+
+    function userDocRole() {
+      return get(/databases/$(database)/documents/utenti/$(request.auth.uid)).data.role;
+    }
+
+    function isAdmin() {
+      return isAuthenticated() && (
+        request.auth.token.get('admin', false) == true ||
+        request.auth.token.get('role', '') == 'admin' ||
+        (userDocExists() && userDocRole() == 'admin')
+      );
+    }
+
+    function isResponsabile() {
+      return isAuthenticated() && (
+        request.auth.token.get('role', '') == 'responsabile' ||
+        (userDocExists() && userDocRole() == 'responsabile')
+      );
+    }
+
+    function isManager() {
+      return isAdmin() || isResponsabile();
+    }
+
+    function targetIsAdmin(userId) {
+      return exists(/databases/$(database)/documents/utenti/$(userId)) &&
+        get(/databases/$(database)/documents/utenti/$(userId)).data.role == 'admin';
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+
+    function isValidTokenItem(tokens, idx) {
+      return tokens.size() <= idx ||
+        (tokens[idx] is string &&
+         tokens[idx].size() > 0 &&
+         tokens[idx].size() <= 512);
+    }
+
+    function isValidTokenList(tokens) {
+      return tokens is list &&
+        tokens.size() <= 10 &&
+        isValidTokenItem(tokens, 0) &&
+        isValidTokenItem(tokens, 1) &&
+        isValidTokenItem(tokens, 2) &&
+        isValidTokenItem(tokens, 3) &&
+        isValidTokenItem(tokens, 4) &&
+        isValidTokenItem(tokens, 5) &&
+        isValidTokenItem(tokens, 6) &&
+        isValidTokenItem(tokens, 7) &&
+        isValidTokenItem(tokens, 8) &&
+        isValidTokenItem(tokens, 9);
+    }
+
+    function isValidQualificationItem(quals, idx) {
+      return quals.size() <= idx ||
+        (quals[idx] is string &&
+         quals[idx] in ['autista', 'capo', 'dae', 'quarto']);
+    }
+
+    function isValidQualificationsList(quals) {
+      return quals is list &&
+        quals.size() <= 4 &&
+        isValidQualificationItem(quals, 0) &&
+        isValidQualificationItem(quals, 1) &&
+        isValidQualificationItem(quals, 2) &&
+        isValidQualificationItem(quals, 3);
+    }
+
+    function isValidUnavailabilityItem(items, idx) {
+      return items.size() <= idx ||
+        (items[idx] is map &&
+         items[idx].keys().hasAll(['id', 'fromDate', 'toDate']) &&
+         items[idx].keys().hasOnly(['id', 'fromDate', 'toDate', 'reason']) &&
+         items[idx].id is string && items[idx].id.size() > 0 && items[idx].id.size() <= 64 &&
+         items[idx].fromDate is string && items[idx].fromDate.size() >= 8 && items[idx].fromDate.size() <= 16 &&
+         items[idx].toDate is string && items[idx].toDate.size() >= 8 && items[idx].toDate.size() <= 16 &&
+         (!('reason' in items[idx]) || items[idx].reason == null ||
+          (items[idx].reason is string && items[idx].reason.size() <= 120)));
+    }
+
+    function isValidUnavailabilitiesList(items) {
+      return items is list &&
+        items.size() <= 20 &&
+        isValidUnavailabilityItem(items, 0) &&
+        isValidUnavailabilityItem(items, 1) &&
+        isValidUnavailabilityItem(items, 2) &&
+        isValidUnavailabilityItem(items, 3) &&
+        isValidUnavailabilityItem(items, 4) &&
+        isValidUnavailabilityItem(items, 5) &&
+        isValidUnavailabilityItem(items, 6) &&
+        isValidUnavailabilityItem(items, 7) &&
+        isValidUnavailabilityItem(items, 8) &&
+        isValidUnavailabilityItem(items, 9) &&
+        isValidUnavailabilityItem(items, 10) &&
+        isValidUnavailabilityItem(items, 11) &&
+        isValidUnavailabilityItem(items, 12) &&
+        isValidUnavailabilityItem(items, 13) &&
+        isValidUnavailabilityItem(items, 14) &&
+        isValidUnavailabilityItem(items, 15) &&
+        isValidUnavailabilityItem(items, 16) &&
+        isValidUnavailabilityItem(items, 17) &&
+        isValidUnavailabilityItem(items, 18) &&
+        isValidUnavailabilityItem(items, 19);
+    }
+
+    function isValidUser(data, userId) {
+      return hasRequiredFields(['name', 'role', 'team', 'qualifications']) &&
+        hasOnlyAllowedFields([
+          'uid', 'badge', 'name', 'role', 'team', 'managedTeam',
+          'abilitazioneCode', 'emergencyDriver', 'qualifications',
+          'unavailabilities', 'fcmTokens', 'createdAt', 'updatedAt'
+        ]) &&
+        (!('uid' in data) || (data.uid is string && data.uid == userId && data.uid.size() > 0 && data.uid.size() <= 128)) &&
+        isValidOptionalString('badge', 1, 32) &&
+        data.name is string && data.name.size() > 0 && data.name.size() <= 100 &&
+        data.role in ['volontario', 'dipendente', 'responsabile', 'admin'] &&
+        data.team in ['A', 'B', 'C', 'NONE'] &&
+        (!('managedTeam' in data) || data.managedTeam == null || (data.managedTeam is string && data.managedTeam in ['A', 'B', 'C', 'ALL'])) &&
+        isValidOptionalString('abilitazioneCode', 1, 32) &&
+        (!('emergencyDriver' in data) || data.emergencyDriver is bool) &&
+        isValidQualificationsList(data.qualifications) &&
+        (!('unavailabilities' in data) || isValidUnavailabilitiesList(data.unavailabilities)) &&
+        (!('fcmTokens' in data) || isValidTokenList(data.fcmTokens)) &&
+        (!('createdAt' in data) || data.createdAt is timestamp) &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    function isValidUserSecret(data) {
+      return hasRequiredFields(['badge', 'pin', 'accessToken', 'tokenRevoked']) &&
+        hasOnlyAllowedFields(['badge', 'pin', 'accessToken', 'tokenRevoked', 'passwordHash', 'updatedAt']) &&
+        data.badge is string && data.badge.size() > 0 && data.badge.size() <= 32 &&
+        data.pin is string && data.pin.size() >= 4 && data.pin.size() <= 16 &&
+        data.accessToken is string && data.accessToken.size() > 0 && data.accessToken.size() <= 256 &&
+        data.tokenRevoked is bool &&
+        isValidOptionalString('passwordHash', 64, 128) &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    function isValidCrewSlot(slotVal) {
+      return slotVal is map &&
+        slotVal.keys().hasAll(['personId', 'personName', 'status', 'readState']) &&
+        slotVal.keys().hasOnly(['personId', 'personName', 'status', 'readState']) &&
+        (slotVal.personId == null || (slotVal.personId is string && slotVal.personId.size() > 0 && slotVal.personId.size() <= 128)) &&
+        (slotVal.personName == null || (slotVal.personName is string && slotVal.personName.size() > 0 && slotVal.personName.size() <= 100)) &&
+        slotVal.status is string &&
+        slotVal.status in ['CONFERMATO', 'IN_ATTESA', 'SPOSTATO', 'SCOPERTO', 'OPZIONALE'] &&
+        slotVal.readState is string &&
+        slotVal.readState in ['READ', 'UNREAD', 'NONE'];
+    }
+
+    function isValidShift(data) {
+      return hasRequiredFields(['weekId', 'team', 'dayLabel', 'dayType', 'slotName', 'isDipendente', 'crew']) &&
+        hasOnlyAllowedFields([
+          'id', 'weekId', 'team', 'dayLabel', 'isoDate', 'dayType',
+          'slotName', 'isDipendente', 'dipPersonName', 'crew',
+          'createdAt', 'updatedAt'
+        ]) &&
+        isValidOptionalString('id', 1, 128) &&
+        data.weekId is string && data.weekId.size() > 0 && data.weekId.size() <= 32 &&
+        data.team in ['A', 'B', 'C'] &&
+        data.dayLabel is string && data.dayLabel.size() > 0 && data.dayLabel.size() <= 64 &&
+        isValidOptionalString('isoDate', 8, 16) &&
+        data.dayType in ['Feriale', 'Festivo'] &&
+        data.slotName is string && data.slotName.size() > 0 && data.slotName.size() <= 50 &&
+        data.isDipendente is bool &&
+        isValidOptionalNullableString('dipPersonName', 0, 100) &&
+        data.crew is map &&
+        data.crew.keys().hasOnly(['autista', 'capo', 'dae', 'quarto']) &&
+        (!('autista' in data.crew) || isValidCrewSlot(data.crew.autista)) &&
+        (!('capo' in data.crew) || isValidCrewSlot(data.crew.capo)) &&
+        (!('dae' in data.crew) || isValidCrewSlot(data.crew.dae)) &&
+        (!('quarto' in data.crew) || isValidCrewSlot(data.crew.quarto)) &&
+        (!('createdAt' in data) || data.createdAt is timestamp) &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp);
+    }
+
+    // Helpers to enforce volunteer/employee self-service availability rules
+    function slotIsFree(slotVal) {
+      return slotVal.personId == null &&
+        slotVal.status in ['SCOPERTO', 'OPZIONALE'];
+    }
+
+    function slotOwnedByCaller(slotVal) {
+      return slotVal.personId == request.auth.uid;
+    }
+
+    function isValidCrewRoleAvailabilityChange(roleKey) {
+      let oldCrew = resource.data.crew;
+      let newCrew = request.resource.data.crew;
+      let hadOld = roleKey in oldCrew;
+      let hasNew = roleKey in newCrew;
+
+      return (!hadOld && !hasNew) ||
+        (hadOld && hasNew && oldCrew[roleKey] == newCrew[roleKey]) ||
+        // Give availability on a free/uncovered slot (must be IN_ATTESA, cannot self-confirm)
+        (hadOld && hasNew &&
+         slotIsFree(oldCrew[roleKey]) &&
+         slotOwnedByCaller(newCrew[roleKey]) &&
+         newCrew[roleKey].status == 'IN_ATTESA') ||
+        // Withdraw own pending availability (cannot withdraw CONFERMATO or SPOSTATO)
+        (hadOld && hasNew &&
+         slotOwnedByCaller(oldCrew[roleKey]) &&
+         oldCrew[roleKey].status == 'IN_ATTESA' &&
+         slotIsFree(newCrew[roleKey]));
+    }
+
+    function isValidAvailabilityUpdate() {
+      return request.resource.data.diff(resource.data).affectedKeys().hasOnly(['crew', 'updatedAt']) &&
+        areImmutableFieldsUnchanged([
+          'id', 'weekId', 'team', 'dayLabel', 'isoDate', 'dayType',
+          'slotName', 'isDipendente', 'dipPersonName', 'createdAt'
+        ]) &&
+        isValidCrewRoleAvailabilityChange('autista') &&
+        isValidCrewRoleAvailabilityChange('capo') &&
+        isValidCrewRoleAvailabilityChange('dae') &&
+        isValidCrewRoleAvailabilityChange('quarto');
+    }
+
+    function isValidNotification(data) {
+      return hasRequiredFields([
+          'volunteerId', 'volunteerName', 'respName',
+          'action', 'detail', 'sentAt', 'status'
+        ]) &&
+        hasOnlyAllowedFields([
+          'id', 'volunteerId', 'volunteerName', 'respName',
+          'action', 'detail', 'sentAt', 'status', 'readAt', 'createdAt', 'createdBy'
+        ]) &&
+        isValidOptionalString('id', 1, 128) &&
+        data.volunteerId is string && data.volunteerId.size() > 0 && data.volunteerId.size() <= 128 &&
+        data.volunteerName is string && data.volunteerName.size() > 0 && data.volunteerName.size() <= 100 &&
+        data.respName is string && data.respName.size() > 0 && data.respName.size() <= 100 &&
+        data.action in ['CONFERMATO', 'SPOSTATO', 'INSERITO', 'SOSTITUITO', 'CANCELLATO', 'INDISPONIBILE'] &&
+        data.detail is string && data.detail.size() > 0 && data.detail.size() <= 500 &&
+        (data.sentAt is timestamp || (data.sentAt is string && data.sentAt.size() > 0 && data.sentAt.size() <= 64)) &&
+        data.status in ['UNREAD', 'READ'] &&
+        (!('readAt' in data) || data.readAt == null || data.readAt is timestamp || (data.readAt is string && data.readAt.size() > 0 && data.readAt.size() <= 64)) &&
+        (!('createdAt' in data) || data.createdAt is timestamp) &&
+        isValidOptionalString('createdBy', 1, 128);
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    // 1. utenti/{userId}
+    match /utenti/{userId} {
+      allow read: if isAuthenticated();
+
+      allow create: if isManager() &&
+        isValidUser(request.resource.data, userId) &&
+        (isAdmin() || (
+          request.resource.data.role in ['volontario', 'dipendente'] &&
+          (!('managedTeam' in request.resource.data) || request.resource.data.managedTeam == null)
+        ));
+
+      allow update: if isValidUser(request.resource.data, userId) && (
+        // User can update ONLY their own fcmTokens, unavailabilities and updatedAt
+        (isOwner(userId) &&
+         request.resource.data.diff(resource.data).affectedKeys().hasOnly(['fcmTokens', 'unavailabilities', 'updatedAt']) &&
+         areImmutableFieldsUnchanged([
+           'uid', 'badge', 'name', 'role', 'team', 'managedTeam',
+           'abilitazioneCode', 'emergencyDriver', 'qualifications', 'createdAt'
+         ])) ||
+        // Managers can manage profiles; only admin can modify role or managedTeam
+        (isManager() &&
+         areImmutableFieldsUnchanged(['uid', 'createdAt']) &&
+         (isAdmin() || (
+           resource.data.role != 'admin' &&
+           areImmutableFieldsUnchanged(['role', 'managedTeam'])
+         )))
+      );
+
+      allow delete: if isAdmin() || (isResponsabile() && resource.data.role != 'admin');
+    }
+
+    // 2. utenti_segreti/{userId}
+    match /utenti_segreti/{userId} {
+      allow read: if false;
+
+      allow create, update: if isManager() &&
+        isValidUserSecret(request.resource.data) &&
+        (isAdmin() || !targetIsAdmin(userId));
+
+      allow delete: if isAdmin() || (isResponsabile() && !targetIsAdmin(userId));
+    }
+
+    // 3. turni/{shiftId}
+    match /turni/{shiftId} {
+      allow read: if isAuthenticated();
+
+      allow create: if isManager() && isValidShift(request.resource.data);
+
+      allow update: if isValidShift(request.resource.data) && (
+        (isManager() && areImmutableFieldsUnchanged(['id', 'createdAt'])) ||
+        (isAuthenticated() && isValidAvailabilityUpdate())
+      );
+
+      allow delete: if isManager();
+    }
+
+    // 4. notifiche_turni/{notifId} (Immutable Audit Log)
+    match /notifiche_turni/{notifId} {
+      allow read: if isAuthenticated() &&
+        (resource.data.volunteerId == request.auth.uid || isManager());
+
+      allow create: if isValidNotification(request.resource.data) &&
+        request.resource.data.status == 'UNREAD' &&
+        (!('readAt' in request.resource.data) || request.resource.data.readAt == null) &&
+        (
+          isManager() ||
+          (
+            isAuthenticated() &&
+            request.resource.data.action == 'INDISPONIBILE' &&
+            request.resource.data.createdAt == request.time &&
+            request.resource.data.createdBy == request.auth.uid
+          )
+        );
+
+      allow update: if isAuthenticated() &&
+        resource.data.volunteerId == request.auth.uid &&
+        isValidNotification(request.resource.data) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'readAt']) &&
+        resource.data.status == 'UNREAD' &&
+        request.resource.data.status == 'READ' &&
+        request.resource.data.readAt != null;
+
+      allow delete: if false;
+    }
+
+    // Default Deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
