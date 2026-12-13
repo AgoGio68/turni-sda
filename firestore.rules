@@ -74,6 +74,14 @@ service cloud.firestore {
     //   - createdAt: timestamp (optional, immutable; required == request.time for INDISPONIBILE)
     //   - createdBy: string (optional, immutable, 1..128 chars; required == request.auth.uid for INDISPONIBILE)
     //
+    // Collection: config
+    // Document ID: {docId}
+    // Fields:
+    //   - windowSize: int (required, 2..4)
+    //   - windowOffset: int (required, 0..52)
+    //   - updatedAt: timestamp (optional)
+    //   - updatedBy: string (optional, 1..128 chars)
+    //
     // ===============================================================
 
     // ===============================================================
@@ -362,6 +370,15 @@ service cloud.firestore {
         isValidOptionalString('createdBy', 1, 128);
     }
 
+    function isValidConfig(data) {
+      return hasRequiredFields(['windowSize', 'windowOffset']) &&
+        hasOnlyAllowedFields(['windowSize', 'windowOffset', 'updatedAt', 'updatedBy']) &&
+        data.windowSize is int && data.windowSize >= 2 && data.windowSize <= 4 &&
+        data.windowOffset is int && data.windowOffset >= 0 && data.windowOffset <= 52 &&
+        (!('updatedAt' in data) || data.updatedAt is timestamp) &&
+        isValidOptionalString('updatedBy', 1, 128);
+    }
+
     // ===============================================================
     // Collection Rules
     // ===============================================================
@@ -447,6 +464,15 @@ service cloud.firestore {
         resource.data.status == 'UNREAD' &&
         request.resource.data.status == 'READ' &&
         request.resource.data.readAt != null;
+
+      allow delete: if false;
+    }
+
+    // 5. config/{docId}
+    match /config/{docId} {
+      allow read: if isAuthenticated();
+
+      allow create, update: if isManager() && isValidConfig(request.resource.data);
 
       allow delete: if false;
     }

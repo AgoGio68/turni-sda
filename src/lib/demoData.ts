@@ -21,11 +21,105 @@ export const DEMO_USERS: UserProfile[] = [
   }
 ];
 
+const WEEKDAYS_IT = ['Dom', 'Lun', 'Mar', 'Mer', 'Gio', 'Ven', 'Sab'];
+const MONTHS_SHORT_IT = ['Gen', 'Feb', 'Mar', 'Apr', 'Mag', 'Giu', 'Lug', 'Ago', 'Set', 'Ott', 'Nov', 'Dic'];
+const ITALIAN_HOLIDAYS = new Set(['01-01', '01-06', '04-25', '05-01', '06-02', '08-15', '11-01', '12-08', '12-25', '12-26']);
+const TEAMS_ORDER: TeamId[] = ['A', 'B', 'C'];
+
+function formatShortDayMonth(d: Date): string {
+  const dd = String(d.getDate()).padStart(2, '0');
+  return `${dd} ${MONTHS_SHORT_IT[d.getMonth()]}`;
+}
+
+function formatDayLabel(d: Date): string {
+  const wd = WEEKDAYS_IT[d.getDay()];
+  return `${wd} ${formatShortDayMonth(d)}`;
+}
+
+function toIsoDate(d: Date): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function isItalianHoliday(d: Date): boolean {
+  const mmdd = `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  return ITALIAN_HOLIDAYS.has(mmdd);
+}
+
+function generateOperationalWeeks(
+  startWeekNum: number,
+  count: number,
+  startFridayIso: string,
+  startTeamIdx: number
+): { weeks: WeekBlock[]; shifts: ShiftItem[] } {
+  const weeks: WeekBlock[] = [];
+  const shifts: ShiftItem[] = [];
+  const [y, m, day] = startFridayIso.split('-').map(Number);
+
+  for (let w = 0; w < count; w++) {
+    const weekNum = startWeekNum + w;
+    const weekId = `W${weekNum}`;
+    const team = TEAMS_ORDER[(startTeamIdx + w) % 3];
+    const startFri = new Date(y, m - 1, day + w * 7);
+    const endFri = new Date(y, m - 1, day + (w + 1) * 7);
+
+    weeks.push({
+      id: weekId,
+      label: `Turno Squadra ${team} (${formatDayLabel(startFri)} 20:00 – ${formatDayLabel(endFri)} 20:00)`,
+      shortLabel: `${formatShortDayMonth(startFri)} – ${formatShortDayMonth(endFri)} 20:00`,
+      team
+    });
+
+    const entries: OperationalSlotSpec[] = [];
+    // Venerdì inizio turno (sera 20:00-08:00)
+    entries.push({
+      label: formatDayLabel(startFri),
+      isoDate: toIsoDate(startFri),
+      dayType: 'Festivo',
+      slots: ['Notte (20:00–08:00)']
+    });
+
+    // Sabato -> Giovedì
+    for (let offset = 1; offset <= 6; offset++) {
+      const cur = new Date(startFri.getFullYear(), startFri.getMonth(), startFri.getDate() + offset);
+      const dow = cur.getDay(); // 6=Sab, 0=Dom, 1..4=Lun..Gio
+      const holiday = dow === 6 || dow === 0 || isItalianHoliday(cur);
+      const dayType: 'Feriale' | 'Festivo' = holiday ? 'Festivo' : 'Feriale';
+      const morning = holiday ? 'Mattina (08:00–13:00)' : 'Mattina (06:00–13:00)';
+      const night = dow === 6 ? 'Notte (20:00–08:00)' : 'Notte (20:00–06:00)';
+      entries.push({
+        label: formatDayLabel(cur),
+        isoDate: toIsoDate(cur),
+        dayType,
+        slots: [morning, 'Pomeriggio (13:00–20:00)', night]
+      });
+    }
+
+    // Venerdì fine turno (mattina e pomeriggio fino alle 20:00)
+    const endHoliday = isItalianHoliday(endFri);
+    entries.push({
+      label: formatDayLabel(endFri),
+      isoDate: toIsoDate(endFri),
+      dayType: endHoliday ? 'Festivo' : 'Feriale',
+      slots: [endHoliday ? 'Mattina (08:00–13:00)' : 'Mattina (06:00–13:00)', 'Pomeriggio (13:00–20:00)']
+    });
+
+    shifts.push(...buildOperationalWeek(weekId, team, entries));
+  }
+
+  return { weeks, shifts };
+}
+
+const extraPlan = generateOperationalWeeks(5, 12, '2026-12-25', 1); // W5..W16 (fino a Marzo 2027)
+
 export const INITIAL_WEEKS: WeekBlock[] = [
   { id: 'W1', label: 'Turno Squadra A (Lun 30 Nov – Ven 04 Dic 20:00)', shortLabel: '30 Nov – 04 Dic 20:00', team: 'A' },
   { id: 'W2', label: 'Turno Squadra B (Ven 04 Dic 20:00 – Ven 11 Dic 20:00)', shortLabel: '04 Dic – 11 Dic 20:00', team: 'B' },
   { id: 'W3', label: 'Turno Squadra C (Ven 11 Dic 20:00 – Ven 18 Dic 20:00)', shortLabel: '11 Dic – 18 Dic 20:00', team: 'C' },
-  { id: 'W4', label: 'Turno Squadra A (Ven 18 Dic 20:00 – Ven 25 Dic 20:00)', shortLabel: '18 Dic – 25 Dic 20:00', team: 'A' }
+  { id: 'W4', label: 'Turno Squadra A (Ven 18 Dic 20:00 – Ven 25 Dic 20:00)', shortLabel: '18 Dic – 25 Dic 20:00', team: 'A' },
+  ...extraPlan.weeks
 ];
 
 function emptyCrew(): ShiftItem['crew'] {
@@ -118,7 +212,8 @@ export const INITIAL_SHIFTS: ShiftItem[] = [
   ...w1Shifts,
   ...w2Shifts,
   ...w3Shifts,
-  ...w4Shifts
+  ...w4Shifts,
+  ...extraPlan.shifts
 ];
 
 export const INITIAL_NOTIFICATIONS: NotificationRecord[] = [];

@@ -7,11 +7,16 @@ interface PushSetupBannerProps {
 }
 
 export function PushSetupBanner({ uid }: PushSetupBannerProps) {
-  const [statusMsg, setStatusMsg] = useState<string | null>(null);
-  const [enabled, setEnabled] = useState<boolean>(
-    typeof Notification !== 'undefined' && Notification.permission === 'granted'
+  const [initiallyEnabled] = useState<boolean>(
+    () => typeof Notification !== 'undefined' && Notification.permission === 'granted'
   );
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [enabled, setEnabled] = useState<boolean>(initiallyEnabled);
   const [busy, setBusy] = useState(false);
+
+  if (initiallyEnabled) {
+    return null;
+  }
 
   const handleEnable = async () => {
     setBusy(true);

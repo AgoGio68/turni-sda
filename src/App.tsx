@@ -49,7 +49,13 @@ import { VolunteerView } from './components/VolunteerView';
 import { CoordinatorView } from './components/CoordinatorView';
 import { BlockingAlertModal } from './components/BlockingAlertModal';
 import { APP_VERSION_LABEL, RELEASE_NOTES } from './lib/versionInfo';
-import { formatItDate } from './lib/dateUtils';
+import {
+  findRestViolation,
+  findShiftConflictInDateRange,
+  formatItDate,
+  getCurrentWeekIndex,
+  formatRestViolationMessage
+} from './lib/dateUtils';
 
 function formatNow() {
   const d = new Date();
@@ -92,6 +98,24 @@ export function App() {
   const [usersList, setUsersList] = useState<UserProfile[]>(DEMO_USERS);
   const [shifts, setShifts] = useState<ShiftItem[]>(INITIAL_SHIFTS);
   const [notifications, setNotifications] = useState<NotificationRecord[]>(INITIAL_NOTIFICATIONS);
+  const [planningConfig, setPlanningConfig] = useState<{ windowSize: 2 | 4; windowOffset: number }>(() => {
+    const minOffset = getCurrentWeekIndex(INITIAL_WEEKS, INITIAL_SHIFTS);
+    try {
+      const raw = window.localStorage.getItem('turni_sda_planning_config');
+      if (raw) {
+        const parsed = JSON.parse(raw) as { windowSize?: number; windowOffset?: number };
+        const ws = parsed.windowSize === 4 ? 4 : 2;
+        const wo =
+          typeof parsed.windowOffset === 'number' && parsed.windowOffset >= minOffset
+            ? parsed.windowOffset
+            : minOffset;
+        return { windowSize: ws, windowOffset: wo };
+      }
+    } catch {
+      // ignore
+    }
+    return { windowSize: 2, windowOffset: minOffset };
+  });
   const [toast, setToast] = useState<string | null>(null);
   const [showReleaseNotes, setShowReleaseNotes] = useState<boolean>(() => {
     return window.localStorage.getItem('turni_sda_seen_version') !== APP_VERSION_LABEL;
@@ -282,8 +306,10 @@ export function App() {
         readState: 'NONE' as const
       });
       const list: ShiftItem[] = [];
+      const seenIds = new Set<string>();
       snap.forEach((d) => {
         if (!/-d\d{2}-s\d+$/.test(d.id)) return;
+        seenIds.add(d.id);
         const raw = d.data() as ShiftItem;
         const c = raw.crew || ({} as ShiftItem['crew']);
         list.push({
@@ -297,7 +323,23 @@ export function App() {
           }
         });
       });
-      list.sort((a, b) => a.id.localeCompare(b.id));
+      const missingShifts = INITIAL_SHIFTS.filter((s) => !seenIds.has(s.id));
+      if (missingShifts.length > 0) {
+        list.push(...missingShifts);
+        if (isMgr) {
+          Promise.all(
+            missingShifts.map((s) =>
+              setDoc(doc(firestore, 'turni', s.id), { ...s, updatedAt: serverTimestamp() }, { merge: true })
+            )
+          ).catch(console.error);
+        }
+      }
+      list.sort((a, b) => {
+        const wa = Number(a.weekId.replace(/\D/g, '')) || 0;
+        const wb = Number(b.weekId.replace(/\D/g, '')) || 0;
+        if (wa !== wb) return wa - wb;
+        return a.id.localeCompare(b.id);
+      });
       setShifts(list);
       setSyncLive(true);
     }, (err) => {
@@ -349,10 +391,26 @@ export function App() {
     }
   };
 
-  return () => {
+    const unsubConfig = onSnapshot(doc(firestore, 'config', 'planning'), (snap) => {
+      if (!snap.exists()) return;
+      const data = snap.data() as { windowSize?: number; windowOffset?: number };
+      const minOffset = getCurrentWeekIndex(INITIAL_WEEKS, INITIAL_SHIFTS);
+      const next = {
+        windowSize: (data.windowSize === 4 ? 4 : 2) as 2 | 4,
+        windowOffset:
+          typeof data.windowOffset === 'number' && data.windowOffset >= minOffset
+            ? data.windowOffset
+            : minOffset
+      };
+      setPlanningConfig(next);
+      window.localStorage.setItem('turni_sda_planning_config', JSON.stringify(next));
+    });
+
+    return () => {
       unsubUsers();
       unsubShifts();
       unsubNotifs();
+      unsubConfig();
     };
   }, [fbAuthReady, user?.uid, user?.role]);
 
@@ -393,6 +451,14 @@ export function App() {
   const handleGiveAvail = async (shiftId: string, roleKey: RoleKey) => {
     const target = shifts.find((s) => s.id === shiftId);
     if (!target) return;
+
+    const restViolation = findRestViolation(user.uid, target, shifts);
+    if (restViolation) {
+      setToast(formatRestViolationMessage(restViolation));
+      setTimeout(() => setToast(null), 5000);
+      return;
+    }
+
     const nextCrew = {
       ...target.crew,
       [roleKey]: {
@@ -459,6 +525,14 @@ export function App() {
   const handleAssignOrReplace = async (shiftId: string, roleKey: RoleKey, newUser: UserProfile) => {
     const targetShift = shifts.find((s) => s.id === shiftId);
     if (!targetShift) return;
+
+    const restViolation = findRestViolation(newUser.uid, targetShift, shifts);
+    if (restViolation) {
+      setToast(formatRestViolationMessage(restViolation, newUser.name));
+      setTimeout(() => setToast(null), 5000);
+      return;
+    }
+
     const oldSlot = targetShift.crew[roleKey];
     const now = formatNow();
 
@@ -582,6 +656,13 @@ export function App() {
 
     const movingSlot = fromShift.crew[fromRoleKey];
     if (!movingSlot.personId || !movingSlot.personName) return;
+
+    const restViolation = findRestViolation(movingSlot.personId, toShift, shifts, fromShiftId);
+    if (restViolation) {
+      setToast(formatRestViolationMessage(restViolation, movingSlot.personName));
+      setTimeout(() => setToast(null), 5000);
+      return;
+    }
 
     const clearedFromCrew = {
       ...fromShift.crew,
@@ -724,6 +805,15 @@ export function App() {
   };
 
   const handleAddUnavailability = async (fromDate: string, toDate: string, reason?: string) => {
+    const conflictShift = findShiftConflictInDateRange(user.uid, fromDate, toDate, shifts);
+    if (conflictShift) {
+      setToast(
+        `Impossibile segnalare indisponibilità: risulti già inserito nel turno ${conflictShift.dayLabel} (${conflictShift.slotName}).`
+      );
+      setTimeout(() => setToast(null), 5000);
+      return;
+    }
+
     const newPeriod = {
       id: `unav-${Date.now()}`,
       fromDate,
@@ -769,18 +859,28 @@ export function App() {
     setTimeout(() => setToast(null), 4000);
   };
 
-  const handleRemoveUnavailability = async (id: string) => {
-    const nextPeriods = (user.unavailabilities || []).filter((p) => p.id !== id);
-    const updatedUser = { ...user, unavailabilities: nextPeriods };
-    persistUser(updatedUser);
-    setUsersList((prev) => prev.map((u) => (u.uid === user.uid ? updatedUser : u)));
+  const handleRemoveUnavailability = async (id: string, targetUid?: string) => {
+    const uid = targetUid || user?.uid;
+    if (!uid) return;
+    const target = usersList.find((u) => u.uid === uid) || (user?.uid === uid ? user : null);
+    if (!target) return;
+
+    const nextPeriods = (target.unavailabilities || []).filter((p) => p.id !== id);
+    const updatedTarget = { ...target, unavailabilities: nextPeriods };
+    if (user && uid === user.uid) {
+      persistUser(updatedTarget);
+    }
+    setUsersList((prev) => prev.map((u) => (u.uid === uid ? updatedTarget : u)));
 
     if (isFirebaseConfigured && db && auth?.currentUser) {
-      await updateDoc(doc(db, 'utenti', user.uid), {
+      await updateDoc(doc(db, 'utenti', uid), {
         unavailabilities: nextPeriods,
         updatedAt: serverTimestamp()
       });
     }
+
+    setToast('Indisponibilità rimossa.');
+    setTimeout(() => setToast(null), 3000);
   };
 
   const handleSetManagerRole = async (
@@ -816,6 +916,27 @@ export function App() {
         setTimeout(() => setToast(null), 4000);
       } catch (err) {
         console.error('Errore azzeramento turni:', err);
+      }
+    }
+  };
+
+  const handleUpdatePlanningConfig = async (next: { windowSize: 2 | 4; windowOffset: number }) => {
+    setPlanningConfig(next);
+    window.localStorage.setItem('turni_sda_planning_config', JSON.stringify(next));
+    if (isFirebaseConfigured && db && auth?.currentUser) {
+      try {
+        await setDoc(
+          doc(db, 'config', 'planning'),
+          {
+            windowSize: next.windowSize,
+            windowOffset: next.windowOffset,
+            updatedBy: auth.currentUser.uid,
+            updatedAt: serverTimestamp()
+          },
+          { merge: true }
+        );
+      } catch (err) {
+        console.error('Errore salvataggio configurazione finestra:', err);
       }
     }
   };
@@ -911,6 +1032,9 @@ export function App() {
             onRegenerateAccess={handleRegenerateAccess}
             onSetManagerRole={handleSetManagerRole}
             onResetAllShifts={handleResetAllShifts}
+            onRemoveUnavailability={(targetUid, periodId) => handleRemoveUnavailability(periodId, targetUid)}
+            planningConfig={planningConfig}
+            onUpdatePlanningConfig={handleUpdatePlanningConfig}
           />
         ) : (
           <VolunteerView
@@ -918,6 +1042,7 @@ export function App() {
             weeks={INITIAL_WEEKS}
             shifts={shifts}
             notifications={notifications}
+            planningConfig={planningConfig}
             onGiveAvailability={handleGiveAvail}
             onRemoveAvailability={handleRemoveAvail}
             onAddUnavailability={handleAddUnavailability}

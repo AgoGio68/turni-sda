@@ -1,8 +1,15 @@
 import { useState } from 'react';
-import { Calendar, CheckCircle2, Bell, Clock, ChevronLeft, ChevronRight, Ban, Trash2 } from 'lucide-react';
+import { Calendar, CheckCircle2, Bell, Clock, Ban, Trash2 } from 'lucide-react';
 import type { NotificationRecord, RoleKey, ShiftItem, UserProfile, WeekBlock } from '../lib/types';
 import { ROLE_LABELS } from '../lib/demoData';
-import { findUnavailabilityForShift, formatItDate } from '../lib/dateUtils';
+import {
+  findRestViolation,
+  findShiftConflictInDateRange,
+  findUnavailabilityForShift,
+  formatItDate,
+  formatRestViolationMessage,
+  getCurrentWeekIndex
+} from '../lib/dateUtils';
 import { PushSetupBanner } from './PushSetupBanner';
 
 interface VolunteerViewProps {
@@ -10,6 +17,7 @@ interface VolunteerViewProps {
   weeks: WeekBlock[];
   shifts: ShiftItem[];
   notifications: NotificationRecord[];
+  planningConfig: { windowSize: 2 | 4; windowOffset: number };
   onGiveAvailability: (shiftId: string, roleKey: RoleKey) => void;
   onRemoveAvailability: (shiftId: string, roleKey: RoleKey) => void;
   onAddUnavailability: (fromDate: string, toDate: string, reason?: string) => void;
@@ -21,22 +29,26 @@ export function VolunteerView({
   weeks,
   shifts,
   notifications,
+  planningConfig,
   onGiveAvailability,
   onRemoveAvailability,
   onAddUnavailability,
   onRemoveUnavailability
 }: VolunteerViewProps) {
   const [tab, setTab] = useState<'disp' | 'my' | 'alerts'>('disp');
-  const [filterMode, setFilterMode] = useState<'MY_TEAM' | 'ALL'>('MY_TEAM');
-  const [windowOffset, setWindowOffset] = useState(0);
+  const [filterMode, setFilterMode] = useState<'ALL' | 'MY_TEAM'>('ALL');
   const [showUnavailModal, setShowUnavailModal] = useState(false);
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState('');
   const [reason, setReason] = useState('');
 
-  const maxOffset = Math.max(0, weeks.length - 2);
-  const visibleWeeks = weeks.slice(windowOffset, windowOffset + 2);
+  const windowSize = planningConfig.windowSize;
+  const minOffset = getCurrentWeekIndex(weeks, shifts);
+  const maxOffset = Math.max(minOffset, weeks.length - windowSize);
+  const windowOffset = Math.max(minOffset, Math.min(planningConfig.windowOffset, maxOffset));
+  const visibleWeeks = weeks.slice(windowOffset, windowOffset + windowSize);
   const visibleWeekIds = new Set(visibleWeeks.map((w) => w.id));
+  const activeAndFutureWeekIds = new Set(weeks.slice(minOffset).map((w) => w.id));
 
   const filteredShifts = shifts.filter((s) => {
     if (s.isDipendente || !visibleWeekIds.has(s.weekId)) return false;
@@ -48,7 +60,7 @@ export function VolunteerView({
 
   const myShifts: Array<{ shift: ShiftItem; role: RoleKey; status: string }> = [];
   shifts.forEach((s) => {
-    if (s.isDipendente) return;
+    if (s.isDipendente || !activeAndFutureWeekIds.has(s.weekId)) return;
     (Object.keys(s.crew) as RoleKey[]).forEach((rk) => {
       if (s.crew[rk].personId === user.uid) {
         myShifts.push({ shift: s, role: rk, status: s.crew[rk].status });
@@ -65,33 +77,23 @@ export function VolunteerView({
 
       {/* Team & Rotation Card */}
       <div className="bg-[var(--bg-card)] border border-[var(--border-color)] rounded-xl p-3.5 flex items-center justify-between gap-2 text-xs">
-        <div className="flex items-center gap-2">
-          <button
-            onClick={() => setWindowOffset((o) => Math.max(0, o - 1))}
-            disabled={windowOffset === 0}
-            className="p-1.5 rounded-lg border border-[var(--border-color)] hover:bg-[var(--bg-subtle)] disabled:opacity-40 cursor-pointer"
-          >
-            <ChevronLeft className="w-3.5 h-3.5" />
-          </button>
-          <div>
-            <div className="text-[var(--text-muted)]">Finestra 2 Settimane (A → B → C)</div>
-            <div className="font-semibold mt-0.5">
-              {visibleWeeks.map((w, idx) => (
-                <span key={w.id}>
-                  {idx > 0 && ' · '}
-                  Sett. {windowOffset + idx + 1}: Sq. {w.team}
-                  {w.team === user.team ? ' (Tua)' : ''}
-                </span>
-              ))}
-            </div>
+        <div>
+          <div className="text-[var(--text-muted)]">
+            Periodo aperto ({windowSize === 4 ? '1 Mese · 4 Sett.' : '2 Settimane'}):{' '}
+            <strong className="text-[var(--text-main)]">
+              {visibleWeeks[0]?.shortLabel.split('–')[0].trim()} –{' '}
+              {visibleWeeks[visibleWeeks.length - 1]?.shortLabel.split('–')[1]?.trim()}
+            </strong>
           </div>
-          <button
-            onClick={() => setWindowOffset((o) => Math.min(maxOffset, o + 1))}
-            disabled={windowOffset >= maxOffset}
-            className="p-1.5 rounded-lg border border-[var(--border-color)] hover:bg-[var(--bg-subtle)] disabled:opacity-40 cursor-pointer"
-          >
-            <ChevronRight className="w-3.5 h-3.5" />
-          </button>
+          <div className="font-semibold mt-0.5">
+            {visibleWeeks.map((w, idx) => (
+              <span key={w.id}>
+                {idx > 0 && ' · '}
+                Sett. {windowOffset + idx + 1}: Sq. {w.team}
+                {w.team === user.team ? ' (Tua)' : ''}
+              </span>
+            ))}
+          </div>
         </div>
         <span className="px-2.5 py-1 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 font-semibold text-right shrink-0">
           Sq. {user.team}
@@ -125,11 +127,12 @@ export function VolunteerView({
                   {p.reason ? ` · ${p.reason}` : ''}
                 </span>
                 <button
+                  type="button"
                   onClick={() => onRemoveUnavailability(p.id)}
-                  className="p-1 hover:opacity-75 cursor-pointer"
+                  className="px-2 py-1 rounded-md border border-red-500/30 hover:bg-red-500/15 font-medium inline-flex items-center gap-1 cursor-pointer shrink-0"
                   title="Rimuovi indisponibilità"
                 >
-                  <Trash2 className="w-3.5 h-3.5" />
+                  <Trash2 className="w-3.5 h-3.5" /> Rimuovi
                 </button>
               </div>
             ))}
@@ -169,16 +172,6 @@ export function VolunteerView({
         <div className="space-y-3">
           <div className="flex gap-2 text-xs">
             <button
-              onClick={() => setFilterMode('MY_TEAM')}
-              className={`flex-1 py-2 px-3 rounded-xl font-medium cursor-pointer transition ${
-                filterMode === 'MY_TEAM'
-                  ? 'bg-[#1b4332] text-white'
-                  : 'bg-[var(--bg-card)] border border-[var(--border-color)] text-[var(--text-muted)]'
-              }`}
-            >
-              Solo Mia Squadra ({user.team})
-            </button>
-            <button
               onClick={() => setFilterMode('ALL')}
               className={`flex-1 py-2 px-3 rounded-xl font-medium cursor-pointer transition ${
                 filterMode === 'ALL'
@@ -187,6 +180,16 @@ export function VolunteerView({
               }`}
             >
               Tutte (+ Aiuti Urgenti)
+            </button>
+            <button
+              onClick={() => setFilterMode('MY_TEAM')}
+              className={`flex-1 py-2 px-3 rounded-xl font-medium cursor-pointer transition ${
+                filterMode === 'MY_TEAM'
+                  ? 'bg-[#1b4332] text-white'
+                  : 'bg-[var(--bg-card)] border border-[var(--border-color)] text-[var(--text-muted)]'
+              }`}
+            >
+              Solo Mia Squadra ({user.team})
             </button>
           </div>
 
@@ -198,6 +201,7 @@ export function VolunteerView({
               (rk) => !s.crew[rk].personId && (rk === 'autista' ? Boolean(user.emergencyDriver) : true)
             );
             const unavailPeriod = findUnavailabilityForShift(user, s);
+            const restViolation = !myRoleInShift ? findRestViolation(user.uid, s, shifts) : null;
 
             return (
               <div
@@ -221,7 +225,7 @@ export function VolunteerView({
                         : 'bg-red-500/15 text-red-600 dark:text-red-400'
                     }`}
                   >
-                    Sq. {s.team} {s.team !== user.team ? '· Extra' : ''}
+                    Squadra {s.team}
                   </span>
                 </div>
 
@@ -269,6 +273,10 @@ export function VolunteerView({
                   ) : unavailPeriod ? (
                     <span className="px-3 py-1.5 rounded-lg bg-red-500/10 text-red-600 dark:text-red-400 font-medium">
                       🚫 Non disponibile ({formatItDate(unavailPeriod.fromDate)}–{formatItDate(unavailPeriod.toDate)})
+                    </span>
+                  ) : restViolation ? (
+                    <span className="px-3 py-1.5 rounded-lg bg-amber-500/15 border border-amber-500/30 text-amber-700 dark:text-amber-300 font-medium">
+                      ⚠️ {formatRestViolationMessage(restViolation)}
                     </span>
                   ) : openRolesForMe.length > 0 ? (
                     openRolesForMe.map((rk) => (
@@ -350,12 +358,14 @@ export function VolunteerView({
       )}
 
       {/* Modal Non Disponibile */}
-      {showUnavailModal && (
+      {showUnavailModal && (() => {
+        const unavailShiftConflict = findShiftConflictInDateRange(user.uid, fromDate, toDate, shifts);
+        return (
         <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              if (!fromDate || !toDate || toDate < fromDate) return;
+              if (!fromDate || !toDate || toDate < fromDate || unavailShiftConflict) return;
               onAddUnavailability(fromDate, toDate, reason.trim() || undefined);
               setFromDate('');
               setToDate('');
@@ -413,19 +423,31 @@ export function VolunteerView({
               />
             </div>
 
-            <p className="text-[var(--text-muted)]">
-              Verrà inviato un avviso ai responsabili della <strong>Squadra {user.team}</strong>.
-            </p>
+            {unavailShiftConflict ? (
+              <div className="p-2.5 rounded-lg bg-red-500/15 border border-red-500/40 text-red-600 dark:text-red-400 font-semibold">
+                ⛔ Risulti già inserito nel turno {unavailShiftConflict.dayLabel} ({unavailShiftConflict.slotName}). Non puoi dichiararti non disponibile in questo periodo.
+              </div>
+            ) : (
+              <p className="text-[var(--text-muted)]">
+                Verrà inviato un avviso ai responsabili della <strong>Squadra {user.team}</strong>.
+              </p>
+            )}
 
             <button
               type="submit"
-              className="w-full py-2.5 rounded-xl bg-red-600 hover:bg-red-500 text-white font-semibold cursor-pointer"
+              disabled={Boolean(unavailShiftConflict)}
+              className={`w-full py-2.5 rounded-xl text-white font-semibold ${
+                unavailShiftConflict
+                  ? 'bg-red-700/60 opacity-60 cursor-not-allowed'
+                  : 'bg-red-600 hover:bg-red-500 cursor-pointer'
+              }`}
             >
-              Invia ai Responsabili
+              {unavailShiftConflict ? '⛔ Invio negato (turno già presente)' : 'Invia ai Responsabili'}
             </button>
           </form>
         </div>
-      )}
+        );
+      })()}
     </div>
   );
 }

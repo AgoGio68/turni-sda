@@ -9,6 +9,7 @@ import {
   RefreshCw,
   Search,
   ShieldAlert,
+  Trash2,
   UserPlus,
   Users
 } from 'lucide-react';
@@ -23,7 +24,13 @@ import type {
   WeekBlock
 } from '../lib/types';
 import { ROLE_LABELS } from '../lib/demoData';
-import { findUnavailabilityForShift, formatItDate } from '../lib/dateUtils';
+import {
+  findRestViolation,
+  findUnavailabilityForShift,
+  formatItDate,
+  formatRestViolationMessage,
+  getCurrentWeekIndex
+} from '../lib/dateUtils';
 import { PushSetupBanner } from './PushSetupBanner';
 
 interface CoordinatorViewProps {
@@ -45,6 +52,9 @@ interface CoordinatorViewProps {
   onRegenerateAccess: (uid: string) => void;
   onSetManagerRole: (uid: string, role: UserRole, managedTeam: TeamId | 'ALL' | null) => void;
   onResetAllShifts: () => void;
+  onRemoveUnavailability: (uid: string, periodId: string) => void;
+  planningConfig: { windowSize: 2 | 4; windowOffset: number };
+  onUpdatePlanningConfig: (next: { windowSize: 2 | 4; windowOffset: number }) => void;
 }
 
 const TEAM_BADGE: Record<TeamId, string> = {
@@ -67,11 +77,13 @@ export function CoordinatorView({
   onAddUser,
   onRegenerateAccess,
   onSetManagerRole,
-  onResetAllShifts
+  onResetAllShifts,
+  onRemoveUnavailability,
+  planningConfig,
+  onUpdatePlanningConfig
 }: CoordinatorViewProps) {
   const isSuperAdmin = currentUser.role === 'admin';
   const [section, setSection] = useState<'turni' | 'anagrafica' | 'assenze'>('turni');
-  const [windowOffset, setWindowOffset] = useState(0);
   const [teamFilter, setTeamFilter] = useState<'ALL' | TeamId>(
     currentUser.role === 'responsabile' && currentUser.managedTeam && currentUser.managedTeam !== 'ALL'
       ? currentUser.managedTeam
@@ -87,14 +99,18 @@ export function CoordinatorView({
   const [anagTeamFilter, setAnagTeamFilter] = useState<'ALL' | TeamId>('ALL');
   const [anagTypeFilter, setAnagTypeFilter] = useState<'ALL' | 'volontario' | 'dipendente'>('ALL');
   const [showAddModal, setShowAddModal] = useState(false);
+  const [newBadge, setNewBadge] = useState('');
   const [newName, setNewName] = useState('');
   const [newEmail, setNewEmail] = useState('');
   const [newRole, setNewRole] = useState<UserRole>('volontario');
   const [newTeam, setNewTeam] = useState<TeamId>('A');
   const [newQuals, setNewQuals] = useState<RoleKey[]>(['dae']);
 
-  const maxOffset = Math.max(0, weeks.length - 2);
-  const visibleWeeks = weeks.slice(windowOffset, windowOffset + 2);
+  const windowSize = planningConfig.windowSize;
+  const minOffset = getCurrentWeekIndex(weeks, shifts);
+  const maxOffset = Math.max(minOffset, weeks.length - windowSize);
+  const windowOffset = Math.max(minOffset, Math.min(planningConfig.windowOffset, maxOffset));
+  const visibleWeeks = weeks.slice(windowOffset, windowOffset + windowSize);
 
   const isEligibleForRole = (v: UserProfile, roleKey: RoleKey) => {
     if (!v.qualifications.includes(roleKey)) return false;
@@ -122,6 +138,8 @@ export function CoordinatorView({
   const selectedVolunteer = volunteers.find((v) => v.uid === selectedUid);
   const selectedUnavail =
     activeShift && selectedVolunteer ? findUnavailabilityForShift(selectedVolunteer, activeShift) : null;
+  const selectedRestViolation =
+    activeShift && selectedVolunteer ? findRestViolation(selectedVolunteer.uid, activeShift, shifts) : null;
   const movingVolunteer = activeSlot?.personId
     ? volunteers.find((v) => v.uid === activeSlot.personId)
     : undefined;
@@ -131,6 +149,10 @@ export function CoordinatorView({
   const moveTargetUnavail =
     movingVolunteer && moveTargetShiftObj
       ? findUnavailabilityForShift(movingVolunteer, moveTargetShiftObj)
+      : null;
+  const moveTargetRestViolation =
+    movingVolunteer && moveTargetShiftObj
+      ? findRestViolation(movingVolunteer.uid, moveTargetShiftObj, shifts, activeShift?.id)
       : null;
   const unreadCount = notifications.filter((n) => n.status === 'UNREAD').length;
 
@@ -152,12 +174,14 @@ export function CoordinatorView({
     e.preventDefault();
     if (!newName.trim()) return;
     onAddUser({
+      badge: newBadge.trim() || undefined,
       name: newName.trim(),
       email: newEmail.trim() || undefined,
       role: newRole,
       team: newTeam,
       qualifications: newQuals.length ? newQuals : ['quarto']
     });
+    setNewBadge('');
     setNewName('');
     setNewEmail('');
     setNewQuals(['dae']);
@@ -213,44 +237,71 @@ export function CoordinatorView({
       {section === 'turni' ? (
         <>
           {/* Top KPI & 2-Week Controls */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-            <div className="bg-[var(--bg-card)] border border-[var(--border-color)] rounded-xl p-4 flex flex-col justify-between">
-              <div className="text-xs text-[var(--text-muted)]">Finestra 2 Settimane (A → B → C)</div>
-              <div className="mt-1.5 flex items-center justify-between gap-2">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+            <div className="bg-[var(--bg-card)] border border-[var(--border-color)] rounded-xl p-4 flex flex-col justify-between gap-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-xs text-[var(--text-muted)]">Finestra Turni (A → B → C)</div>
+                <div className="inline-flex rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] p-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUpdatePlanningConfig({
+                        windowSize: 2,
+                        windowOffset: Math.max(minOffset, Math.min(windowOffset, Math.max(minOffset, weeks.length - 2)))
+                      })
+                    }
+                    className={`px-2 py-0.5 rounded-md font-semibold cursor-pointer transition ${
+                      windowSize === 2 ? 'bg-[#1b4332] text-white' : 'text-[var(--text-muted)]'
+                    }`}
+                  >
+                    2 Sett.
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUpdatePlanningConfig({
+                        windowSize: 4,
+                        windowOffset: Math.max(minOffset, Math.min(windowOffset, Math.max(minOffset, weeks.length - 4)))
+                      })
+                    }
+                    className={`px-2 py-0.5 rounded-md font-semibold cursor-pointer transition ${
+                      windowSize === 4 ? 'bg-[#1b4332] text-white' : 'text-[var(--text-muted)]'
+                    }`}
+                  >
+                    1 Mese
+                  </button>
+                </div>
+              </div>
+              <div className="flex items-center justify-between gap-2">
                 <button
-                  onClick={() => setWindowOffset((o) => Math.max(0, o - 1))}
-                  disabled={windowOffset === 0}
+                  onClick={() =>
+                    onUpdatePlanningConfig({ windowSize, windowOffset: Math.max(minOffset, windowOffset - 1) })
+                  }
+                  disabled={windowOffset <= minOffset}
                   className="p-1.5 rounded-lg border border-[var(--border-color)] hover:bg-[var(--bg-subtle)] disabled:opacity-40 cursor-pointer"
                 >
                   <ChevronLeft className="w-4 h-4" />
                 </button>
                 <span className="text-sm font-semibold text-center">
-                  {visibleWeeks[0]?.shortLabel.split('–')[0].trim()} – {visibleWeeks[1]?.shortLabel.split('–')[1].trim()}
+                  {visibleWeeks[0]?.shortLabel.split('–')[0].trim()} –{' '}
+                  {visibleWeeks[visibleWeeks.length - 1]?.shortLabel.split('–')[1]?.trim()}
                 </span>
                 <button
-                  onClick={() => setWindowOffset((o) => Math.min(maxOffset, o + 1))}
+                  onClick={() =>
+                    onUpdatePlanningConfig({ windowSize, windowOffset: Math.min(maxOffset, windowOffset + 1) })
+                  }
                   disabled={windowOffset >= maxOffset}
                   className="p-1.5 rounded-lg border border-[var(--border-color)] hover:bg-[var(--bg-subtle)] disabled:opacity-40 cursor-pointer"
                 >
                   <ChevronRight className="w-4 h-4" />
                 </button>
               </div>
-              <div className="mt-2 flex justify-center gap-2 text-xs">
+              <div className="flex flex-wrap justify-center gap-1.5 text-[11px]">
                 {visibleWeeks.map((w, i) => (
                   <span key={w.id} className={`px-2 py-0.5 rounded-full border font-medium ${TEAM_BADGE[w.team]}`}>
                     Sett. {windowOffset + i + 1}: Sq. {w.team}
                   </span>
                 ))}
-              </div>
-            </div>
-
-            <div className="bg-[var(--bg-card)] border border-[var(--border-color)] rounded-xl p-4">
-              <div className="text-xs text-[var(--text-muted)]">Equipaggio Standard</div>
-              <div className="mt-2 grid grid-cols-2 gap-1.5 text-xs">
-                <span className="px-2 py-1 rounded bg-[var(--bg-subtle)] font-medium">1. Autista</span>
-                <span className="px-2 py-1 rounded bg-[var(--bg-subtle)] font-medium">2. Capo Serv.</span>
-                <span className="px-2 py-1 rounded bg-[var(--bg-subtle)] font-medium">3. Op. DAE</span>
-                <span className="px-2 py-1 rounded border border-dashed border-[var(--border-color)] text-[var(--text-muted)]">4. Affianc. (opz.)</span>
               </div>
             </div>
 
@@ -477,6 +528,7 @@ export function CoordinatorView({
                     <th className="py-2.5 px-4 font-medium">Squadra</th>
                     <th className="py-2.5 px-4 font-medium">Periodo di Assenza</th>
                     <th className="py-2.5 px-4 font-medium">Motivo</th>
+                    <th className="py-2.5 px-4 font-medium text-right">Azioni</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border-color)]">
@@ -505,6 +557,16 @@ export function CoordinatorView({
                       </td>
                       <td className="py-3 px-4 text-[var(--text-muted)]">
                         {period.reason || '—'}
+                      </td>
+                      <td className="py-3 px-4 text-right">
+                        <button
+                          type="button"
+                          onClick={() => onRemoveUnavailability(person.uid, period.id)}
+                          className="px-2.5 py-1 rounded-lg border border-red-500/30 text-red-600 dark:text-red-400 hover:bg-red-500/10 font-medium inline-flex items-center gap-1 cursor-pointer"
+                          title="Rimuovi indisponibilità"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" /> Rimuovi
+                        </button>
                       </td>
                     </tr>
                   ))}
@@ -753,14 +815,20 @@ export function CoordinatorView({
                   )
                   .map((v) => {
                     const unav = findUnavailabilityForShift(v, activeShift);
+                    const rest = findRestViolation(v.uid, activeShift, shifts);
                     return (
                       <option key={v.uid} value={v.uid}>
-                        {unav ? '⚠️ [NON DISP.] ' : ''}
+                        {rest ? '⛔ [RIPOSO <11h] ' : unav ? '⚠️ [NON DISP.] ' : ''}
                         {v.badge ? `#${v.badge} ` : ''}{v.name} (Sq. {v.team === 'NONE' ? 'DIP' : v.team})
                       </option>
                     );
                   })}
               </select>
+              {selectedRestViolation && (
+                <div className="p-2.5 rounded-lg bg-red-500/15 border border-red-500/40 text-red-600 dark:text-red-400 text-xs font-semibold">
+                  ⛔ {formatRestViolationMessage(selectedRestViolation, selectedVolunteer?.name)}
+                </div>
+              )}
               {selectedUnavail && (
                 <div className="p-2.5 rounded-lg bg-red-500/15 border border-red-500/30 text-red-600 dark:text-red-400 text-xs font-medium">
                   ⚠️ Attenzione: <strong>{selectedVolunteer?.name}</strong> ha segnalato di NON essere disponibile dal{' '}
@@ -770,18 +838,24 @@ export function CoordinatorView({
                 </div>
               )}
               <button
+                disabled={Boolean(selectedRestViolation)}
                 onClick={() => {
+                  if (selectedRestViolation) return;
                   const target = volunteers.find((v) => v.uid === selectedUid);
                   if (target) onAssignOrReplace(modalCtx.shiftId, modalCtx.roleKey, target);
                   setModalCtx(null);
                 }}
-                className={`w-full py-2.5 px-4 rounded-xl text-white text-xs font-semibold cursor-pointer shadow-sm ${
-                  selectedUnavail
-                    ? 'bg-red-600 hover:bg-red-500'
-                    : 'bg-[#1b4332] hover:bg-[#2d6a4f]'
+                className={`w-full py-2.5 px-4 rounded-xl text-white text-xs font-semibold shadow-sm ${
+                  selectedRestViolation
+                    ? 'bg-red-700/60 opacity-60 cursor-not-allowed'
+                    : selectedUnavail
+                    ? 'bg-red-600 hover:bg-red-500 cursor-pointer'
+                    : 'bg-[#1b4332] hover:bg-[#2d6a4f] cursor-pointer'
                 }`}
               >
-                {selectedUnavail
+                {selectedRestViolation
+                  ? '⛔ Inserimento negato (riposo < 11h)'
+                  : selectedUnavail
                   ? '⚠️ Inserisci comunque (Forza)'
                   : activeSlot.personName
                   ? '✓ Sostituisci e Conferma'
@@ -838,14 +912,22 @@ export function CoordinatorView({
                         )
                         .map((s) => {
                           const unav = movingVolunteer ? findUnavailabilityForShift(movingVolunteer, s) : null;
+                          const rest = movingVolunteer
+                            ? findRestViolation(movingVolunteer.uid, s, shifts, activeShift.id)
+                            : null;
                           return (
                             <option key={s.id} value={s.id}>
-                              {unav ? '⚠️ [NON DISP.] ' : ''}
+                              {rest ? '⛔ [RIPOSO <11h] ' : unav ? '⚠️ [NON DISP.] ' : ''}
                               {s.dayLabel} · {s.slotName} (Sq. {s.team})
                             </option>
                           );
                         })}
                     </select>
+                    {moveTargetRestViolation && (
+                      <div className="p-2 rounded-lg bg-red-500/15 border border-red-500/40 text-red-600 dark:text-red-400 text-xs font-semibold">
+                        ⛔ {formatRestViolationMessage(moveTargetRestViolation, movingVolunteer?.name)}
+                      </div>
+                    )}
                     {moveTargetUnavail && (
                       <div className="p-2 rounded-lg bg-red-500/15 border border-red-500/30 text-red-600 dark:text-red-400 text-xs font-medium">
                         ⚠️ Attenzione: <strong>{movingVolunteer?.name}</strong> non è disponibile dal{' '}
@@ -853,7 +935,9 @@ export function CoordinatorView({
                       </div>
                     )}
                     <button
+                      disabled={Boolean(moveTargetRestViolation)}
                       onClick={() => {
+                        if (moveTargetRestViolation) return;
                         if (moveTargetShiftId) {
                           onMoveVolunteer(
                             modalCtx.shiftId,
@@ -864,11 +948,19 @@ export function CoordinatorView({
                           setModalCtx(null);
                         }
                       }}
-                      className={`w-full py-2 rounded-lg text-white text-xs font-semibold cursor-pointer ${
-                        moveTargetUnavail ? 'bg-red-600 hover:bg-red-500' : 'bg-amber-600 hover:bg-amber-500'
+                      className={`w-full py-2 rounded-lg text-white text-xs font-semibold ${
+                        moveTargetRestViolation
+                          ? 'bg-red-700/60 opacity-60 cursor-not-allowed'
+                          : moveTargetUnavail
+                          ? 'bg-red-600 hover:bg-red-500 cursor-pointer'
+                          : 'bg-amber-600 hover:bg-amber-500 cursor-pointer'
                       }`}
                     >
-                      {moveTargetUnavail ? '⚠️ Sposta comunque (Forza)' : '✓ Conferma Spostamento'}
+                      {moveTargetRestViolation
+                        ? '⛔ Spostamento negato (riposo < 11h)'
+                        : moveTargetUnavail
+                        ? '⚠️ Sposta comunque (Forza)'
+                        : '✓ Conferma Spostamento'}
                     </button>
                   </div>
                 )}
@@ -892,15 +984,26 @@ export function CoordinatorView({
               </button>
             </div>
 
-            <div className="space-y-1">
-              <label className="font-medium">Nome e Cognome</label>
-              <input
-                required
-                value={newName}
-                onChange={(e) => setNewName(e.target.value)}
-                placeholder="Es. Mario Rossi"
-                className="w-full px-3 py-2 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)]"
-              />
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="space-y-1 sm:col-span-2">
+                <label className="font-medium">Nome e Cognome</label>
+                <input
+                  required
+                  value={newName}
+                  onChange={(e) => setNewName(e.target.value)}
+                  placeholder="Es. Mario Rossi"
+                  className="w-full px-3 py-2 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)]"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="font-medium">Numero Badge</label>
+                <input
+                  value={newBadge}
+                  onChange={(e) => setNewBadge(e.target.value)}
+                  placeholder="Es. 341"
+                  className="w-full px-3 py-2 rounded-lg border border-[var(--border-color)] bg-[var(--bg-subtle)] font-mono"
+                />
+              </div>
             </div>
 
             <div className="space-y-1">
